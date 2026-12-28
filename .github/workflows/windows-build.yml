@@ -1,0 +1,218 @@
+name: Windows build (unsigned)
+
+# Builds the Windows installers of TimeTrack Desktop and TimeWren Desktop from the
+# public source in timewren/timewren (folder desktop/) at one exact commit.
+#
+# Started by hand only. It has no secrets, a read-only token, no cache, and it
+# creates no tags and no releases. The result is an ordinary workflow artifact.
+# Update signatures are added afterwards on another machine.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Full commit SHA on timewren/timewren main"
+        type: string
+        required: true
+      version:
+        description: "Expected version, e.g. 0.2.36"
+        type: string
+        required: true
+
+run-name: "windows ${{ inputs.version }} ${{ inputs.source_sha }}"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.99"
+  CARGO_TERM_COLOR: never
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  VERSION: ${{ inputs.version }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the inputs
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha must be a full commit SHA"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo "version must be X.Y.Z or X.Y.Z-beta.N"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "start this workflow from main"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: timewren/timewren
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # A commit from a fork can also be fetched by SHA, so check that it is on main.
+      - name: The commit is on main and has the expected version
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/main || { echo "the commit is not on main"; exit 1; }
+          FOUND=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/crates/tt-app/Cargo.toml | head -1)
+          [[ "$FOUND" == "$VERSION" ]] || { echo "the source has version $FOUND"; exit 1; }
+
+  test:
+    needs: source
+    runs-on: windows-2025
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: timewren/timewren
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup override set $env:RUST_TOOLCHAIN
+      - name: Signing rules
+        run: ./scripts/test-windows-signing.ps1
+      - name: cmake and libclang (llama.cpp)
+        run: ./scripts/llama-tools-windows.ps1
+      - name: Tests (TimeTrack)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --locked --features tt-app/local-llm
+      - name: Tests (TimeWren)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test -p tt-core -p tt-data -p tt-ai --locked --features tt-core/brand-timewren
+          cargo test -p tt-app --locked --features brand-timewren brand_
+
+  # TT_FEJLSPOR_DSN is a public client address, the same as in the released apps. It
+  # gives no read or admin access, and the app sends no reports until the user turns
+  # them on.
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: [timetrack, timewren]
+    runs-on: windows-2025
+    timeout-minutes: 300
+    env:
+      TT_BRAND: ${{ matrix.brand }}
+      TT_FEJLSPOR_DSN: "https://771150b3d54c42b4bc40aece3f2e52b2@fejlspor.mahoje.dk/78"
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: timewren/timewren
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup override set $env:RUST_TOOLCHAIN
+      - name: fxc and NSIS
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'fxc.exe (Windows SDK) is missing' }
+          Add-Content $env:GITHUB_PATH (Split-Path $fxc.FullName)
+          choco install nsis --version=3.11.0 --allow-downgrade -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS could not be installed' }
+      - name: cmake and libclang (llama.cpp)
+        run: ./scripts/llama-tools-windows.ps1
+      - name: Build and package (unsigned)
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          ./scripts/bundle-windows.ps1 -OutDir $out
+          $names = @{ timetrack = 'TimeTrack'; timewren = 'TimeWren' }
+          $name = "$($names[$env:TT_BRAND])_$($env:VERSION)_x64-setup.exe"
+          $files = @(Get-ChildItem $out -File)
+          if ($files.Count -ne 1 -or $files[0].Name -cne $name) { throw "Expected only ${name}, got: $($files.Name -join ', ')" }
+          $sha = (Get-FileHash -Algorithm SHA256 $files[0].FullName).Hash.ToLowerInvariant()
+          [ordered]@{
+            brand = $env:TT_BRAND
+            version = $env:VERSION
+            source_repository = 'timewren/timewren'
+            source_sha = $env:SOURCE_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            file = $name
+            size = $files[0].Length
+            sha256 = $sha
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'build-info.json')
+          "$name  sha256:$sha" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-${{ matrix.brand }}-windows-x86_64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Installs the released version on a clean machine and updates it with the same
+  # arguments as the in-app updater. The app itself is not started.
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { brand: timetrack, name: TimeTrack, exe: timetrack.exe, tag: v, sha034: b38f0a12c841043bf7d72f538e18b538f3fc858bb0ad6fd43f2d18987aa621d9, sha035: 7820e74dffaf5ee9db64a17fc5be3e1aca7395b121c2c7f30919bf43799af35d }
+          - { brand: timewren, name: TimeWren, exe: timewren.exe, tag: timewren-v, sha034: 2b27baceef5b3c85208135a627604a4363b6a2c9ab92bda2c80fe30e3b8a6fdf, sha035: 2575160773666b701346237d550717b17df9717dd756a1487b01da45737ebf88 }
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      # Same run, so no token beyond the read-only one is needed.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-${{ matrix.brand }}-windows-x86_64
+          path: new
+      - name: Update an installed version
+        env:
+          NAME: ${{ matrix.name }}
+          EXE: ${{ matrix.exe }}
+          TAG: ${{ matrix.tag }}
+          SHA_034: ${{ matrix.sha034 }}
+          SHA_035: ${{ matrix.sha035 }}
+          TT_FEJLSPOR_DSN: "https://771150b3d54c42b4bc40aece3f2e52b2@fejlspor.mahoje.dk/78"
+        run: |
+          # 0.2.35 itself is built as a rehearsal and then updates 0.2.34.
+          $old, $expected = if ($env:VERSION -eq '0.2.35') { '0.2.34', $env:SHA_034 } else { '0.2.35', $env:SHA_035 }
+          $setup = "$env:RUNNER_TEMP\old-setup.exe"
+          Invoke-WebRequest -OutFile $setup "https://github.com/mahope/timetrack-releases/releases/download/$($env:TAG)$old/$($env:NAME)_${old}_x64-setup.exe"
+          if ((Get-FileHash -Algorithm SHA256 $setup).Hash -ne $expected) { throw "Wrong SHA-256 for $old" }
+          function Install([string]$file, [string[]]$arguments, [string]$version) {
+            $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+            if (-not $p.WaitForExit(180000)) { throw "$file did not finish" }
+            if ($p.ExitCode -ne 0) { throw "$file ended with $($p.ExitCode)" }
+            $key = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($env:NAME)"
+            if ($key.DisplayVersion -ne $version) { throw "Registered version is $($key.DisplayVersion), expected $version" }
+            $app = Join-Path $key.InstallLocation.Trim('"') $env:EXE
+            if (-not (Test-Path $app)) { throw "$app is missing" }
+            (Get-FileHash -Algorithm SHA256 $app).Hash
+          }
+          $before = Install $setup @('/S') $old
+          $new = (Get-ChildItem new\*-setup.exe).FullName
+          $after = Install $new @('/P', '/UPDATE') $env:VERSION
+          if ($before -eq $after) { throw 'The program file was not replaced' }
+          $app = Join-Path $env:LOCALAPPDATA "$($env:NAME)\$($env:EXE)"
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($app))
+          if (-not $text.Contains($env:TT_FEJLSPOR_DSN)) { throw 'Error reporting is missing in the new version' }
+          "$($env:NAME): $old -> $($env:VERSION) installed" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
