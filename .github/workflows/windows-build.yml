@@ -5,6 +5,7 @@ name: Windows build (unsigned)
 #
 # Started by hand only. It has no secrets, a read-only token, no cache, and it
 # creates no tags and no releases. The result is an ordinary workflow artifact.
+# A trial (the default) uploads nothing: the installers disappear with the machine.
 # Update signatures are added afterwards on another machine.
 
 on:
@@ -18,8 +19,12 @@ on:
         description: "Expected version, e.g. 0.2.36"
         type: string
         required: true
+      trial:
+        description: "Trial: test and build, but keep no files. Turn off only for a release"
+        type: boolean
+        default: true
 
-run-name: "windows ${{ inputs.version }} ${{ inputs.source_sha }}"
+run-name: "windows ${{ inputs.version }} ${{ inputs.source_sha }}${{ inputs.trial && ' trial' || '' }}"
 
 permissions:
   contents: read
@@ -90,6 +95,15 @@ jobs:
         run: ./scripts/test-windows-signing.ps1
       - name: cmake and libclang (llama.cpp)
         run: ./scripts/llama-tools-windows.ps1
+      # The hosted machines run in UTC. The tests of clock changes can only fail in a
+      # time zone that has them.
+      - name: Danish time
+        run: |
+          tzutil /s "Romance Standard Time"
+          if ($LASTEXITCODE -ne 0) { throw 'The time zone could not be set' }
+          [TimeZoneInfo]::ClearCachedData()
+          $hour = (Get-Date -Date '2026-07-01T12:00:00Z').ToLocalTime().Hour
+          if ($hour -ne 14) { throw "Expected Danish summer time, got $hour" }
       - name: Tests (TimeTrack)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -159,7 +173,8 @@ jobs:
             sha256 = $sha
           } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'build-info.json')
           "$name  sha256:$sha" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - if: ${{ !inputs.trial }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-${{ matrix.brand }}-windows-x86_64
           path: out/*
@@ -170,6 +185,7 @@ jobs:
   # arguments as the in-app updater. The app itself is not started.
   install:
     needs: build
+    if: ${{ !inputs.trial }}
     strategy:
       fail-fast: false
       matrix:
