@@ -6,6 +6,8 @@ name: Windows build (unsigned)
 # Started by hand only. It has no secrets, a read-only token, no cache, and it
 # creates no tags and no releases. The result is an ordinary workflow artifact.
 # A trial (the default) uploads nothing: the installers disappear with the machine.
+# The macOS apps for a release are built and signed on another machine. Here the same
+# source is only built to check that an installed app can be updated.
 # Update signatures are added afterwards on another machine.
 
 on:
@@ -173,6 +175,15 @@ jobs:
             sha256 = $sha
           } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'build-info.json')
           "$name  sha256:$sha" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+      # Real installers and a real start of the app, with made-up data and no network:
+      # nothing an installed version has saved may be lost. Runs in a trial too.
+      - name: Update installed versions and keep their data
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $new = (Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE 'out\*-setup.exe')).FullName
+          python scripts/test-update.py --brand $env:TT_BRAND --new $new --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'The update test failed' }
       - if: ${{ !inputs.trial }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -181,54 +192,67 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Installs the released version on a clean machine and updates it with the same
-  # arguments as the in-app updater. The app itself is not started.
+  # The same update test on macOS. Nothing is kept, in a release run either.
+  macos:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: [timetrack, timewren]
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      TT_BRAND: ${{ matrix.brand }}
+      TT_FEJLSPOR_DSN: "https://771150b3d54c42b4bc40aece3f2e52b2@fejlspor.mahoje.dk/78"
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: timewren/timewren
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+      - name: cmake (llama.cpp)
+        run: command -v cmake || brew install cmake
+      - name: Build and package (unsigned)
+        run: scripts/bundle-macos.sh aarch64-apple-darwin "$RUNNER_TEMP/out"
+      - name: Update installed versions and keep their data
+        run: python3 scripts/test-update.py --brand "$TT_BRAND" --new "$RUNNER_TEMP"/out/darwin-aarch64-*.app.tar.gz --version "$VERSION"
+
+  # The same test on a clean machine, with the exact file that is kept for the release.
   install:
     needs: build
     if: ${{ !inputs.trial }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { brand: timetrack, name: TimeTrack, exe: timetrack.exe, tag: v, sha034: b38f0a12c841043bf7d72f538e18b538f3fc858bb0ad6fd43f2d18987aa621d9, sha035: 7820e74dffaf5ee9db64a17fc5be3e1aca7395b121c2c7f30919bf43799af35d }
-          - { brand: timewren, name: TimeWren, exe: timewren.exe, tag: timewren-v, sha034: 2b27baceef5b3c85208135a627604a4363b6a2c9ab92bda2c80fe30e3b8a6fdf, sha035: 2575160773666b701346237d550717b17df9717dd756a1487b01da45737ebf88 }
+        brand: [timetrack, timewren]
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      TT_BRAND: ${{ matrix.brand }}
+      TT_FEJLSPOR_DSN: "https://771150b3d54c42b4bc40aece3f2e52b2@fejlspor.mahoje.dk/78"
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: timewren/timewren
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
       # Same run, so no token beyond the read-only one is needed.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: unsigned-${{ matrix.brand }}-windows-x86_64
           path: new
-      - name: Update an installed version
+      - name: Update installed versions and keep their data
         env:
-          NAME: ${{ matrix.name }}
-          EXE: ${{ matrix.exe }}
-          TAG: ${{ matrix.tag }}
-          SHA_034: ${{ matrix.sha034 }}
-          SHA_035: ${{ matrix.sha035 }}
-          TT_FEJLSPOR_DSN: "https://771150b3d54c42b4bc40aece3f2e52b2@fejlspor.mahoje.dk/78"
+          PYTHONUTF8: "1"
         run: |
-          # 0.2.35 itself is built as a rehearsal and then updates 0.2.34.
-          $old, $expected = if ($env:VERSION -eq '0.2.35') { '0.2.34', $env:SHA_034 } else { '0.2.35', $env:SHA_035 }
-          $setup = "$env:RUNNER_TEMP\old-setup.exe"
-          Invoke-WebRequest -OutFile $setup "https://github.com/mahope/timetrack-releases/releases/download/$($env:TAG)$old/$($env:NAME)_${old}_x64-setup.exe"
-          if ((Get-FileHash -Algorithm SHA256 $setup).Hash -ne $expected) { throw "Wrong SHA-256 for $old" }
-          function Install([string]$file, [string[]]$arguments, [string]$version) {
-            $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
-            if (-not $p.WaitForExit(180000)) { throw "$file did not finish" }
-            if ($p.ExitCode -ne 0) { throw "$file ended with $($p.ExitCode)" }
-            $key = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($env:NAME)"
-            if ($key.DisplayVersion -ne $version) { throw "Registered version is $($key.DisplayVersion), expected $version" }
-            $app = Join-Path $key.InstallLocation.Trim('"') $env:EXE
-            if (-not (Test-Path $app)) { throw "$app is missing" }
-            (Get-FileHash -Algorithm SHA256 $app).Hash
-          }
-          $before = Install $setup @('/S') $old
           $new = (Get-ChildItem new\*-setup.exe).FullName
-          $after = Install $new @('/P', '/UPDATE') $env:VERSION
-          if ($before -eq $after) { throw 'The program file was not replaced' }
-          $app = Join-Path $env:LOCALAPPDATA "$($env:NAME)\$($env:EXE)"
-          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($app))
-          if (-not $text.Contains($env:TT_FEJLSPOR_DSN)) { throw 'Error reporting is missing in the new version' }
-          "$($env:NAME): $old -> $($env:VERSION) installed" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          python desktop/scripts/test-update.py --brand $env:TT_BRAND --new $new --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'The update test failed' }
